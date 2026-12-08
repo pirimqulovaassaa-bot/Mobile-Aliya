@@ -10,6 +10,8 @@ flora_care/
 ├─ lib/
 │  ├─ main.dart                 # кіру нүктесі
 │  ├─ core/
+│  │  ├─ account_service.dart   # Google / Apple кіруі
+│  │  ├─ account_sync.dart      # аккаунт деректері мен түпнұсқа фото синхрондауы
 │  │  ├─ logic.dart             # бизнес-логика (UI-сыз, толық тестіленген)
 │  │  ├─ analyzer.dart          # фотоны оқу, тексеру, кішірейту (isolate)
 │  │  ├─ ai.dart / ai_service.dart  # Gemini: промпт, JSON-схема, тексеру, желі
@@ -32,7 +34,7 @@ flora_care/
 
 ## 1. Орнату
 
-Қажет: **Flutter SDK 3.24+** (Dart 3.4+).
+Қажет: Flutter SDK құрамында Dart 3.12 немесе одан жаңа нұсқа.
 
 ```bash
 flutter pub get
@@ -63,6 +65,10 @@ flutter run -d web-server --web-port 8080
 ```bash
 flutter test
 ```
+
+## Аккаунт және бірнеше құрылғыда синхрондау
+
+Профильде Google аккаунты немесе Apple ID арқылы кіруге болады. Кіргенде никнейм, өсімдіктер, скан тарихы және түпнұсқа фотолар серверде сақталып, сол аккаунтпен кірген басқа құрылғыларға жүктеледі. Firebase және Supabase баптау қадамдары: [docs/account_sync_setup.md](docs/account_sync_setup.md).
 
 ## 3. Құрастыру
 

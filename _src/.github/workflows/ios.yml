@@ -30,8 +30,9 @@ jobs:
       - name: Test
         run: flutter test
 
-      # ЖИ баптауы: Settings → Secrets and variables → Actions
-      #   vars.AI_BACKEND_URL    — сервердің мекенжайы (ұсынылады, кілт серверде қалады)
+      # Аккаунт синхрондауы үшін vars.AI_BACKEND_URL міндетті; AI үшін де осы сервер қолданылады.
+      # Firebase iOS config (GoogleService-Info.plist) FlutterFire configure-ден кейін репода болуы керек.
+      #   vars.AI_BACKEND_URL    — сервердің мекенжайы (кілт серверде қалады)
       #   secrets.GEMINI_API_KEY — тікелей режим (кілт қолданба ішіне енеді, тек демо үшін)
       - name: Build iOS (no code signing)
         run: >

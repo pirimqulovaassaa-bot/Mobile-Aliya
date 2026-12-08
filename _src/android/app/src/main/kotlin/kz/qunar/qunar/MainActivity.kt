@@ -1,4 +1,4 @@
-package kz.floracare.flora_care
+package kz.qunar.qunar
 
 import io.flutter.embedding.android.FlutterActivity
 

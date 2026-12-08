@@ -19,3 +19,15 @@ Future<String> savePhotoBytes(Uint8List bytes, String ext) async {
   await file.writeAsBytes(bytes, flush: true);
   return file.path;
 }
+
+/// Синхрондау алдында түпнұсқаны оқиды. Жергілікті файл табылмаса null қайтарады.
+Future<Uint8List?> readPhotoBytes(String path) async {
+  if (path.isEmpty) return null;
+  try {
+    final file = File(path);
+    if (!await file.exists()) return null;
+    return await file.readAsBytes();
+  } on FileSystemException {
+    return null;
+  }
+}

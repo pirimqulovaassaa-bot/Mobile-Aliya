@@ -165,4 +165,26 @@ class PrefsRepo implements PlantRepo {
     };
     await _save();
   }
+
+  @override
+  Future<void> replaceSnapshot({
+    required List<Map<String, Object?>> plants,
+    required List<Map<String, Object?>> observations,
+  }) async {
+    _plants
+      ..clear()
+      ..addAll(plants.map((row) => Map<String, Object?>.from(row)));
+    _obs
+      ..clear()
+      ..addAll(observations.map((row) {
+        final copy = Map<String, Object?>.from(row)..remove('has_original_photo');
+        return copy;
+      }));
+    final ids = [
+      ..._plants.map((row) => (row['id'] as num?)?.toInt() ?? 0),
+      ..._obs.map((row) => (row['id'] as num?)?.toInt() ?? 0),
+    ];
+    _nextId = ids.isEmpty ? 1 : ids.reduce((a, b) => a > b ? a : b) + 1;
+    await _save();
+  }
 }

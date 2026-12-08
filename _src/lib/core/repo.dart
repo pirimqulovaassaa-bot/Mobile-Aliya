@@ -31,4 +31,10 @@ abstract class PlantRepo {
 
   /// Сканды өсімдікке тіркеу (немесе тіркеуді алу) және жазбаны өзгерту.
   Future<void> updateObservation(int id, {int? plantId, String? note});
+
+  /// Бұлттан келген толық көшірмені жергілікті дерекқорға алмастырады.
+  Future<void> replaceSnapshot({
+    required List<Map<String, Object?>> plants,
+    required List<Map<String, Object?>> observations,
+  });
 }

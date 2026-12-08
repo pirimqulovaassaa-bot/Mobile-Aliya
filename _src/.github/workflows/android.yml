@@ -32,8 +32,9 @@ jobs:
       - name: Test
         run: flutter test
 
-      # ЖИ баптауы (міндетті емес): Settings → Secrets and variables → Actions
-      #   vars.AI_BACKEND_URL    — сервердің мекенжайы (ұсынылады, кілт серверде қалады)
+      # Аккаунт синхрондауы үшін vars.AI_BACKEND_URL міндетті; AI үшін де осы сервер қолданылады.
+      # Firebase Android config (google-services.json) FlutterFire configure-ден кейін репода болуы керек.
+      #   vars.AI_BACKEND_URL    — сервердің мекенжайы (кілт серверде қалады)
       #   secrets.GEMINI_API_KEY — тікелей режим (кілт APK ішіне енеді, тек демо үшін)
       # Екеуі де бос болса, қолданба ЖИ-сіз, тек түс талдауымен жұмыс істейді.
       - name: Build release APK

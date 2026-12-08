@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/account_service.dart';
+import '../core/account_sync.dart';
 import '../core/ai.dart';
 import '../core/logic.dart';
 import '../core/models.dart';
@@ -9,9 +13,24 @@ import '../l10n/l10n.dart';
 
 /// Қолданбаның ортақ күйі: деректер, баптаулар, сүзгілер.
 class AppState extends ChangeNotifier {
-  AppState(this.repo);
+  factory AppState(
+    PlantRepo repo, [
+    AccountService? account,
+    AccountSyncService? syncService,
+  ]) {
+    final auth = account ?? AccountService();
+    return AppState._(
+      repo,
+      auth,
+      syncService ?? AccountSyncService(repo, auth),
+    );
+  }
+
+  AppState._(this.repo, this.account, this.syncService);
 
   final PlantRepo repo;
+  final AccountService account;
+  final AccountSyncService syncService;
 
   List<Plant> plants = [];
   List<Observation> observations = [];
@@ -20,6 +39,12 @@ class AppState extends ChangeNotifier {
   bool seenOnboarding = false;
   Lang lang = Lang.kk;
   String userName = '';
+  bool syncing = false;
+  SyncResult? lastSync;
+
+  bool get signedIn => account.user != null;
+  bool get accountConfigured => account.configured && account.supportedPlatform;
+  String? get accountEmail => account.email;
 
   /// Ашық тұрған қойынды (тіл ауысқанда интерфейс қайта сызылады —
   /// пайдаланушы сол бетте қалуы үшін индексі осында сақталады).
@@ -50,6 +75,7 @@ class AppState extends ChangeNotifier {
     await reload();
     loading = false;
     notifyListeners();
+    if (signedIn) unawaited(syncAccount());
   }
 
   Future<void> reload() async {
@@ -75,7 +101,79 @@ class AppState extends ChangeNotifier {
   Future<void> setUserName(String value) async {
     userName = value.trim().length > 40 ? value.trim().substring(0, 40) : value.trim();
     await _prefs.setString('user_name', userName);
+    if (signedIn) {
+      try {
+        await account.updateNickname(userName);
+      } catch (_) {
+        // Лақап ат құрылғыда қалады; келесі синхрондауда серверге жіберіледі.
+      }
+    }
     notifyListeners();
+    await _markCloudDirty();
+  }
+
+  Future<void> signInWithGoogle() async {
+    await account.signInWithGoogle();
+    final providerName = account.user?.displayName?.trim() ?? '';
+    if (userName.isEmpty && providerName.isNotEmpty) {
+      userName = providerName.length > 40 ? providerName.substring(0, 40) : providerName;
+      await _prefs.setString('user_name', userName);
+    }
+    notifyListeners();
+    await syncAccount();
+  }
+
+  Future<void> signInWithApple() async {
+    await account.signInWithApple();
+    final providerName = account.user?.displayName?.trim() ?? '';
+    if (userName.isEmpty && providerName.isNotEmpty) {
+      userName = providerName.length > 40 ? providerName.substring(0, 40) : providerName;
+      await _prefs.setString('user_name', userName);
+    }
+    notifyListeners();
+    await syncAccount();
+  }
+
+  Future<void> signOut() async {
+    await account.signOut();
+    notifyListeners();
+  }
+
+  Future<SyncResult> syncAccount({SyncChoice? choice}) async {
+    if (syncing) return lastSync ?? const SyncResult(SyncStatus.current);
+    syncing = true;
+    notifyListeners();
+    try {
+      final result = await syncService.sync(
+          choice: choice,
+          nickname: userName);
+      lastSync = result;
+      if (result.status == SyncStatus.downloaded ||
+          result.status == SyncStatus.uploaded) {
+        await reload();
+      }
+      if (result.status == SyncStatus.downloaded) {
+        userName = result.nickname.length > 40
+            ? result.nickname.substring(0, 40)
+            : result.nickname;
+        await _prefs.setString('user_name', userName);
+        try {
+          await account.updateNickname(userName);
+        } catch (_) {
+          // Профиль құрылғыда жаңартылды; Firebase есімі кейін синхрондалады.
+        }
+      }
+      return result;
+    } finally {
+      syncing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _markCloudDirty({bool data = false}) async {
+    await _prefs.setBool('cloud_sync_dirty', true);
+    if (data) await _prefs.setBool('cloud_sync_data_dirty', true);
+    if (signedIn) unawaited(syncAccount());
   }
 
   /// Қойындыны есте сақтау (қайта сызуды тудырмайды — тек күй).
@@ -135,12 +233,14 @@ class AppState extends ChangeNotifier {
     final id = await repo.addPlant(name,
         species: species, location: location, catalogId: catalogId);
     await reload();
+    await _markCloudDirty(data: true);
     return id;
   }
 
   Future<void> deletePlant(int id) async {
     await repo.deletePlant(id);
     await reload();
+    await _markCloudDirty(data: true);
   }
 
   /// Скан ЖИ нәтижесімен бірден тарихқа сақталады (өсімдік міндетті емес).
@@ -164,6 +264,7 @@ class AppState extends ChangeNotifier {
       aiJson: ai.encode(),
     );
     await reload();
+    await _markCloudDirty(data: true);
     return id;
   }
 
@@ -171,6 +272,7 @@ class AppState extends ChangeNotifier {
   Future<void> attachObservation(int obsId, int? plantId, {String? note}) async {
     await repo.updateObservation(obsId, plantId: plantId, note: note);
     await reload();
+    await _markCloudDirty(data: true);
   }
 
   Plant? plantById(int? id) {
@@ -191,6 +293,7 @@ class AppState extends ChangeNotifier {
   Future<void> deleteObservation(int id) async {
     await repo.deleteObservation(id);
     await reload();
+    await _markCloudDirty(data: true);
   }
 
   // --- көріністер ---

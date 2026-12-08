@@ -214,4 +214,38 @@ class SqliteRepo implements PlantRepo {
       whereArgs: [id],
     );
   }
+
+  @override
+  Future<void> replaceSnapshot({
+    required List<Map<String, Object?>> plants,
+    required List<Map<String, Object?>> observations,
+  }) async {
+    final oldRows = await _db.query('observations', columns: ['photo_path']);
+    final keepPaths = observations
+        .map((row) => (row['photo_path'] ?? '') as String)
+        .where((path) => path.isNotEmpty)
+        .toSet();
+    await _db.transaction((txn) async {
+      await txn.delete('observations');
+      await txn.delete('plants');
+      for (final source in plants) {
+        await txn.insert('plants', Map<String, Object?>.from(source),
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      for (final source in observations) {
+        final row = Map<String, Object?>.from(source)..remove('has_original_photo');
+        await txn.insert('observations', row,
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+    });
+    for (final row in oldRows) {
+      final path = (row['photo_path'] ?? '') as String;
+      if (path.isEmpty || keepPaths.contains(path)) continue;
+      try {
+        await File(path).delete();
+      } on FileSystemException {
+        // Файл бұған дейін өшірілген болса, елемейміз.
+      }
+    }
+  }
 }

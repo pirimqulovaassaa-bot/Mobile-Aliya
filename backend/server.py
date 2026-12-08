@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -19,7 +20,9 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +32,7 @@ PROJECT = ROOT.parent
 STATIC_DIR = PROJECT / "_src" / "build" / "web"
 DB_PATH = Path(os.getenv("FLORACARE_DB", str(PROJECT / "floracare.db")))
 STATE_MAX_BODY = 30 * 1024 * 1024    # фотолары бар бүкіл қолданба күйі (JSON)
+PHOTO_MAX_BODY = 10 * 1024 * 1024
 
 # Әдепкіде тек осы компьютер. Телефоннан кіру үшін: python3 backend/server.py 0.0.0.0
 HOST = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") \
@@ -67,20 +71,19 @@ def origin_allowed(origin: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Деректер базасы: қолданбаның бүкіл күйі (өсімдіктер, бақылаулар, баптаулар)
-# бір JSON жол ретінде сақталады — клиент бұрын localStorage-ке не жазса, енді
-# сол блок серверде сақталады да, кез келген құрылғыда көрінеді.
-#
-# Екі режим бар:
-# - SUPABASE_URL/SUPABASE_KEY берілсе — сыртқы Supabase Postgres (REST арқылы,
-#   pip қажет емес): Render қайта деплой жасаса да деректер жоғалмайды.
-# - берілмесе — жергілікті SQLite файлы (тек даму/ойнату үшін; Render-дің
-#   тегін жоспарында диск эфемерлі, деректер қайта деплойда ысырылады).
+# Аккаунт деректері Firebase ID token арқылы тексеріледі. Snapshot Supabase
+# Postgres-те, түпнұсқа фотолар private Storage bucket-те сақталады.
+# SUPABASE_URL/SUPABASE_KEY болмаса, тек жергілікті әзірлеуге арналған SQLite
+# және файл қоймасы қолданылады; Render тегін жоспары тұрақты сақтауға кепіл емес.
 # ---------------------------------------------------------------------------
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 SUPABASE_TABLE = os.getenv("SUPABASE_TABLE", "app_state").strip() or "app_state"
+ACCOUNT_STATE_TABLE = os.getenv("ACCOUNT_STATE_TABLE", "account_sync_state").strip() or "account_sync_state"
+PHOTO_BUCKET = os.getenv("ACCOUNT_PHOTO_BUCKET", "account-photos").strip() or "account-photos"
+FIREBASE_WEB_API_KEY = os.getenv("FIREBASE_WEB_API_KEY", "").strip()
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
+ACCOUNT_PHOTO_DIR = PROJECT / "account-photos"
 
 DB_LOCK = threading.Lock()
 
@@ -95,6 +98,144 @@ def init_db() -> None:
             "data TEXT NOT NULL, "
             "updated_at REAL NOT NULL)"
         )
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS account_sync_state ("
+            "uid TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sqlite_get_account_state(uid: str) -> tuple[dict | None, str | None]:
+    with DB_LOCK, sqlite3.connect(DB_PATH) as con:
+        row = con.execute(
+            "SELECT data, updated_at FROM account_sync_state WHERE uid = ?", (uid,)
+        ).fetchone()
+    if not row:
+        return None, None
+    try:
+        return json.loads(row[0]), row[1]
+    except json.JSONDecodeError:
+        return None, None
+
+
+def _sqlite_set_account_state(uid: str, data: dict) -> str:
+    updated_at = _utc_now()
+    raw = json.dumps(data, ensure_ascii=False)
+    with DB_LOCK, sqlite3.connect(DB_PATH) as con:
+        con.execute(
+            "INSERT INTO account_sync_state (uid, data, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(uid) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (uid, raw, updated_at),
+        )
+    return updated_at
+
+
+def _supabase_get_account_state(uid: str) -> tuple[dict | None, str | None]:
+    safe_uid = urllib.parse.quote(uid, safe="")
+    rows = _supabase_request(
+        "GET", f"{ACCOUNT_STATE_TABLE}?uid=eq.{safe_uid}&select=data,updated_at"
+    )
+    if rows and isinstance(rows, list):
+        return rows[0].get("data"), rows[0].get("updated_at")
+    return None, None
+
+
+def _supabase_set_account_state(uid: str, data: dict) -> str:
+    updated_at = _utc_now()
+    _supabase_request(
+        "POST", ACCOUNT_STATE_TABLE,
+        body={"uid": uid, "data": data, "updated_at": updated_at},
+        extra_headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+    )
+    return updated_at
+
+
+def get_account_state(uid: str) -> tuple[dict | None, str | None]:
+    if USE_SUPABASE:
+        return _supabase_get_account_state(uid)
+    return _sqlite_get_account_state(uid)
+
+
+def set_account_state(uid: str, data: dict) -> str:
+    if USE_SUPABASE:
+        return _supabase_set_account_state(uid, data)
+    return _sqlite_set_account_state(uid, data)
+
+
+def _photo_object_path(uid: str, photo_id: str) -> Path:
+    owner = hashlib.sha256(uid.encode()).hexdigest()
+    return ACCOUNT_PHOTO_DIR / owner / photo_id
+
+
+def _storage_url(uid: str, photo_id: str) -> str:
+    owner = urllib.parse.quote(uid, safe="")
+    name = urllib.parse.quote(photo_id, safe="")
+    return f"{SUPABASE_URL}/storage/v1/object/{PHOTO_BUCKET}/{owner}/{name}"
+
+
+def get_account_photo(uid: str, photo_id: str) -> tuple[bytes | None, str | None]:
+    if USE_SUPABASE:
+        req = urllib.request.Request(_storage_url(uid, photo_id), headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return resp.read(PHOTO_MAX_BODY + 1), resp.headers.get_content_type()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None, None
+            raise
+    path = _photo_object_path(uid, photo_id)
+    if not path.is_file():
+        return None, None
+    mime_path = path.with_suffix(".mime")
+    mime = mime_path.read_text("utf-8").strip() if mime_path.is_file() else "image/jpeg"
+    return path.read_bytes(), mime
+
+
+def put_account_photo(uid: str, photo_id: str, data: bytes, mime: str) -> None:
+    if USE_SUPABASE:
+        req = urllib.request.Request(
+            _storage_url(uid, photo_id), data=data, method="POST",
+            headers={
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {SUPABASE_KEY}",
+                "Content-Type": mime,
+                "x-upsert": "true",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            resp.read(1024)
+        return
+    path = _photo_object_path(uid, photo_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.with_suffix(".mime").write_text(mime, "utf-8")
+
+
+def delete_account_photo(uid: str, photo_id: str) -> None:
+    if USE_SUPABASE:
+        req = urllib.request.Request(
+            _storage_url(uid, photo_id), method="DELETE",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                resp.read(1024)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        return
+    path = _photo_object_path(uid, photo_id)
+    for target in (path, path.with_suffix(".mime")):
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _sqlite_get_state() -> dict | None:
@@ -489,8 +630,8 @@ class Handler(SimpleHTTPRequestHandler):
         if origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("X-Content-Type-Options", "nosniff")
         # API жауаптары кэштелмейді; статика әр ашқанда тексеріледі (өзгермесе — 304),
         # сондықтан жаңа деплой бірден көрінеді, ал ауыр файлдар қайта жүктелмейді.
@@ -505,6 +646,165 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _verified_uid(self) -> str | None:
+        if not FIREBASE_WEB_API_KEY:
+            self._json(503, {"ok": False, "code": "auth_not_configured",
+                             "error": "Аккаунт синхрондауы бапталмаған."})
+            return None
+        header = self.headers.get("Authorization", "")
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not token:
+            self._json(401, {"ok": False, "code": "unauthorized", "error": "Кіру қажет."})
+            return None
+        request = urllib.request.Request(
+            f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={urllib.parse.quote(FIREBASE_WEB_API_KEY, safe='')}",
+            data=json.dumps({"idToken": token}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                result = json.loads(response.read())
+            users = result.get("users") or []
+            uid = users[0].get("localId") if users else None
+            if isinstance(uid, str) and uid:
+                return uid
+            self._json(401, {"ok": False, "code": "unauthorized", "error": "Аккаунт токені жарамсыз."})
+        except urllib.error.HTTPError:
+            self._json(401, {"ok": False, "code": "unauthorized", "error": "Аккаунт токені жарамсыз."})
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            self._json(503, {"ok": False, "code": "auth_unavailable", "error": "Аккаунтты тексеру қолжетімсіз."})
+        return None
+
+    def _read_limited_body(self, limit: int) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > limit:
+            self._json(413, {"ok": False, "code": "too_big", "error": "Сұраныс тым үлкен немесе бос."})
+            return None
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self._json(400, {"ok": False, "code": "bad_body", "error": "Сұраныс толық емес."})
+            return None
+        return body
+
+    def _handle_account_state_get(self):
+        uid = self._verified_uid()
+        if uid is None:
+            return
+        try:
+            state, updated_at = get_account_state(uid)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, sqlite3.Error) as e:
+            log(f"account state read failed: {type(e).__name__}")
+            return self._json(502, {"ok": False, "code": "db_unavailable", "error": "Деректерді оқу мүмкін болмады."})
+        return self._json(200, {"ok": True, "state": state, "updated_at": updated_at})
+
+    def _handle_account_state_put(self):
+        uid = self._verified_uid()
+        if uid is None:
+            return
+        raw = self._read_limited_body(STATE_MAX_BODY)
+        if raw is None:
+            return
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json(400, {"ok": False, "code": "bad_json", "error": "JSON қате."})
+        state = payload.get("state") if isinstance(payload, dict) else None
+        if not isinstance(state, dict):
+            return self._json(400, {"ok": False, "code": "bad_state", "error": "Күй форматы дұрыс емес."})
+        plants = state.get("plants", [])
+        observations = state.get("observations", [])
+        hashes = state.get("photo_hashes", {})
+        mimes = state.get("photo_mimes", {})
+        if not isinstance(plants, list) or not isinstance(observations, list) or \
+                not isinstance(hashes, dict) or not isinstance(mimes, dict) or \
+                len(plants) > 5000 or len(observations) > 10000:
+            return self._json(400, {"ok": False, "code": "bad_state", "error": "Күй тізімдері дұрыс емес."})
+        valid_ids = set()
+        for row in observations:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+                return self._json(400, {"ok": False, "code": "bad_state", "error": "Скан жазбасы дұрыс емес."})
+            photo_id = str(row["id"])
+            if re.fullmatch(r"[1-9]\d{0,9}", photo_id):
+                valid_ids.add(photo_id)
+            row.pop("photo_path", None)
+            row["has_original_photo"] = photo_id in hashes
+        clean_hashes = {}
+        clean_mimes = {}
+        for photo_id, digest in hashes.items():
+            key = str(photo_id)
+            if key not in valid_ids or not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+                return self._json(400, {"ok": False, "code": "bad_state", "error": "Фото тізімі дұрыс емес."})
+            clean_hashes[key] = digest.lower()
+            mime = mimes.get(key, "image/jpeg")
+            if mime not in ALLOWED_MIME:
+                return self._json(400, {"ok": False, "code": "bad_state", "error": "Фото форматы дұрыс емес."})
+            clean_mimes[key] = mime
+        nickname = state.get("nickname", "")
+        if not isinstance(nickname, str):
+            nickname = ""
+        safe_state = {
+            "nickname": nickname.strip()[:40],
+            "plants": plants,
+            "observations": observations,
+            "photo_hashes": clean_hashes,
+            "photo_mimes": clean_mimes,
+        }
+        try:
+            previous, previous_version = get_account_state(uid)
+            expected_version = payload.get("expected_updated_at")
+            if expected_version != (previous_version or ""):
+                return self._json(409, {"ok": False, "code": "sync_conflict",
+                                        "error": "Дерек басқа құрылғыда өзгерді."})
+            updated_at = set_account_state(uid, safe_state)
+            old_hashes = (previous or {}).get("photo_hashes", {})
+            for photo_id in set(old_hashes) - set(clean_hashes):
+                delete_account_photo(uid, str(photo_id))
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, sqlite3.Error) as e:
+            log(f"account state save failed: {type(e).__name__}")
+            return self._json(502, {"ok": False, "code": "db_unavailable", "error": "Деректерді сақтау мүмкін болмады."})
+        return self._json(200, {"ok": True, "updated_at": updated_at})
+
+    def _handle_account_photo(self, photo_id: str, method: str):
+        uid = self._verified_uid()
+        if uid is None:
+            return
+        if not re.fullmatch(r"[1-9]\d{0,9}", photo_id):
+            return self._json(400, {"ok": False, "code": "bad_photo_id", "error": "Фото id қате."})
+        try:
+            if method == "GET":
+                data, mime = get_account_photo(uid, photo_id)
+                if data is None:
+                    return self._json(404, {"ok": False, "code": "not_found", "error": "Фото табылмады."})
+                if len(data) > PHOTO_MAX_BODY:
+                    return self._json(413, {"ok": False, "code": "too_big", "error": "Фото тым үлкен."})
+                self.send_response(200)
+                self.send_header("Content-Type", mime or "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if method == "PUT":
+                # Фото PUT жаңа мазмұнды ғана жүктейді; күйдің өзі optimistic
+                # version тексеруімен жаңартылады.
+                raw = self._read_limited_body(PHOTO_MAX_BODY)
+                if raw is None:
+                    return
+                mime = self.headers.get("Content-Type", "").split(";")[0].lower()
+                if mime not in ALLOWED_MIME:
+                    return self._json(415, {"ok": False, "code": "bad_photo", "error": "JPG, PNG немесе WEBP фото қажет."})
+                put_account_photo(uid, photo_id, raw, mime)
+                return self._json(200, {"ok": True})
+            delete_account_photo(uid, photo_id)
+            return self._json(200, {"ok": True})
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, sqlite3.Error) as e:
+            log(f"account photo {method.lower()} failed: {type(e).__name__}")
+            return self._json(502, {"ok": False, "code": "storage_unavailable", "error": "Фотоны сақтау мүмкін болмады."})
+
     def do_OPTIONS(self):  # CORS preflight
         self.send_response(204)
         self.send_header("Content-Length", "0")
@@ -513,13 +813,17 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/health"):
             return self._json(200, {"ok": True, "ai": bool(API_KEY)})
-        if self.path.startswith("/api/state"):
-            return self._json(200, {"ok": True, "state": get_state()})
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/account/state":
+            return self._handle_account_state_get()
+        match = re.fullmatch(r"/api/account/photos/([^/]+)", path)
+        if match:
+            return self._handle_account_photo(match.group(1), "GET")
+        if path.startswith("/api/state"):
+            return self._json(404, {"ok": False, "error": "Бұл ескі ортақ сақтау API-ы өшірілген."})
         return super().do_GET()
 
     def do_POST(self):
-        if self.path.startswith("/api/state"):
-            return self._handle_state_save()
         if not self.path.startswith("/api/analyze"):
             return self._json(404, {"ok": False, "error": "Табылмады"})
         length = int(self.headers.get("Content-Length") or 0)
@@ -538,6 +842,22 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(400, {"ok": False, "code": "bad_json", "error": "JSON қате."})
         except AnalysisError as e:
             return self._json(e.status, {"ok": False, "code": e.code, "error": str(e)})
+
+    def do_PUT(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/account/state":
+            return self._handle_account_state_put()
+        match = re.fullmatch(r"/api/account/photos/([^/]+)", path)
+        if match:
+            return self._handle_account_photo(match.group(1), "PUT")
+        return self._json(404, {"ok": False, "error": "Табылмады"})
+
+    def do_DELETE(self):
+        path = urllib.parse.urlsplit(self.path).path
+        match = re.fullmatch(r"/api/account/photos/([^/]+)", path)
+        if match:
+            return self._handle_account_photo(match.group(1), "DELETE")
+        return self._json(404, {"ok": False, "error": "Табылмады"})
 
     def _handle_state_save(self):
         length = int(self.headers.get("Content-Length") or 0)
